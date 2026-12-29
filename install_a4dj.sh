@@ -257,6 +257,8 @@ static int32_t s24(uint8_t b0, uint8_t b1, uint8_t b2)
  * and even rows the right (measured on the hardware). Channel numbering: 0 = in1 L, 1 = in1 R,
  * 2 = in2 L, 3 = in2 R.
  */
+static int32_t g_peak;
+
 static void decode_in_packet(const uint8_t *p, int len, A4DJShared *shm, uint64_t first_frame, Stats *st)
 {
     int rows = len / ROW_BYTES;
@@ -273,6 +275,7 @@ static void decode_in_packet(const uint8_t *p, int len, A4DJShared *shm, uint64_
             if (chk & 0x80)
                 st->bit7++;
             int32_t v = s24(row[N_STREAMS + s], row[2 * N_STREAMS + s], row[3 * N_STREAMS + s]);
+            if (abs(v) > g_peak) g_peak = abs(v);
             frame[2 * s + (side ^ 1)] = (float)v / 8388608.0f;
         }
     }
@@ -526,11 +529,14 @@ static void publish_clock(Engine *e)
          * the line's rate a little (at most 200 ppm), never by jumping it, so Core Audio sees a steady clock. */
         e->base_host = pred;
         e->base_frame = e->f_in;
-        double adj = e->win_min / (4.0 * A4DJ_RATE);
-        if (adj > 200e-6)
-            adj = 200e-6;
-        if (adj < -200e-6)
-            adj = -200e-6;
+        static double trim; /* learned long-term rate error of the box */
+        double x = e->win_min / (4.0 * A4DJ_RATE);
+        trim += x / 128.0;
+        if (trim > 0.01) trim = 0.01;
+        if (trim < -0.01) trim = -0.01;
+        double adj = trim + x;
+        if (adj > 0.015) adj = 0.015;
+        if (adj < -0.015) adj = -0.015;
         e->rate = e->tpf * (1.0 + adj);
         e->win_n = 0;
         e->win_min = 1e18;
@@ -660,6 +666,8 @@ static int device_start(Engine *e)
         logf_("audio parameters not acknowledged");
         return -1;
     }
+    unsigned char io[2] = {0x05, 2};
+    logf_("set input mode 2: result %d", bulk_out(e, io, 2));
     return 0;
 }
 
@@ -740,6 +748,7 @@ static void run_session(A4DJShared *shm, double tpf)
         if (now_seconds() - last_report >= 30.0) {
             last_report = now_seconds();
             Stats *st = &e->st;
+            logf_("raw input peak %d", (int)g_peak); g_peak = 0;
             logf_("stats: in %llu out ok %llu refused %llu (%s) input resubmit failures %llu check errors %llu underrun flags %llu, input timing: up to %.0f frames late and %.0f early",
                   (unsigned long long)st->in_data_packets, (unsigned long long)st->out_ok, (unsigned long long)st->out_fail,
                   st->out_fail ? libusb_error_name(st->out_fail_code) : "none", (unsigned long long)st->in_resubmit_fail, (unsigned long long)st->check_bad,
