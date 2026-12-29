@@ -35,9 +35,15 @@ Timecode vinyl has not been tested... anyone that does have access to it can you
 ## Install
 
 1. Plug in the Audio 4 DJ.
-2. Download `install_a4dj.sh`.
-3. Open Terminal and run it, for example: `bash ~/Downloads/install_a4dj.sh`
-4. Enter your Mac password when asked. Your Mac's sound cuts out for a second while macOS restarts its audio service.
+2. Open Terminal and run:
+
+```bash
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/bverkron/audio4dj-mac/main/install_a4dj.sh)"
+```
+
+3. Enter your Mac password when asked. Your Mac's sound cuts out for a second while macOS restarts its audio service.
+
+This runs a script that uses `sudo`. To read it first, download the repository and run `bash install_a4dj.sh` instead.
 
 The installer builds the driver on your Mac, installs it, then runs a 10-second self-test. You should see "found the Audio 4 DJ device" and audio frames counted. If you have a cable looping an output back into an input, it also checks that audio for glitches. Without a cable, "the inputs are live but quiet" is normal.
 
@@ -45,7 +51,13 @@ Then choose "Audio 4 DJ" as the audio device in your DJ software.
 
 ## Uninstall
 
-Run `bash ~/Downloads/uninstall_a4dj.sh`. It removes the driver, its background service and everything else the installer added.
+Run:
+
+```bash
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/bverkron/audio4dj-mac/main/uninstall_a4dj.sh)"
+```
+
+It removes the driver, its background service and everything else the installer added.
 
 ## If something goes wrong
 
@@ -63,11 +75,10 @@ There are three parts:
 - **A Core Audio driver** (`Audio4DJ.driver`) presents the box to macOS. It swaps audio with the service through shared memory.
 - **A self-test** (`a4dj-selftest`) plays a tone and records the inputs to check the whole chain.
 
-The source for all three is in `src/`. The installer contains the same files and builds them on your Mac.
+The source for all three is in `src/`. The installer downloads those files and builds them on your Mac.
 
 ## Credits and licence
 
 The Audio 4 DJ's USB protocol was worked out from the Linux driver snd-usb-caiaq by Daniel Mack and contributors. Without it this would not exist.
 
 Because of that, this project is released under the GNU General Public License, version 2 or later. You are free to use, share and change it. If you share a changed version, it must stay under the same licence with its source available.
-
