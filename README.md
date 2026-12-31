@@ -4,6 +4,8 @@ A free, open-source driver that makes the Native Instruments **Audio 4 DJ** work
 
 This is a modified version of [bverkron/audio4dj-mac](https://github.com/bverkron/audio4dj-mac), which builds on [dommoir/audio4dj-mac](https://github.com/dommoir/audio4dj-mac). Like those, it was made with AI assistance.
 
+I'm not a developer, and I maintain this in my spare time. Feel free to open an issue or help others, but I may not be able to reply or fix things.
+
 **Provided as is.** A hobby project with no warranty and no promise of support. Not made, endorsed or supported by Native Instruments; their product names are used only to say which hardware this works with.
 
 ## What this version adds
