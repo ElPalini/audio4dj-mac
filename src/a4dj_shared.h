@@ -12,6 +12,7 @@
 
 #include <stdint.h>
 #include <string.h>
+/* Modified 2026-12-31: a4dj_presence_update added. */
 
 #define A4DJ_SERVICE_NAME "com.saintdesign.audio4dj.helper"
 #define A4DJ_SHM_MAGIC 0xA4D1A4D1u
@@ -125,6 +126,33 @@ static inline int a4dj_zero_timestamp(const A4DJShared *s, uint64_t now_host, do
     *sample_time = (double)z;
     *host_time = (uint64_t)((int64_t)h + (int64_t)(((double)z - (double)f) * ticks_per_frame));
     return 1;
+}
+
+/*
+ * Driver side: whether to show the device, updated once a second. answer: 1 = box plugged in, 0 = not plugged in,
+ * -1 = the helper did not answer. Shows it at once, hides it only after a few answers so that a brief
+ * hiccup (the box being reset, the helper restarting) does not make it vanish from under a DJ set.
+ */
+#define A4DJ_HIDE_AFTER_ABSENT 2
+#define A4DJ_HIDE_AFTER_SILENT 5
+typedef struct {
+    int shown, absent, silent;
+} A4DJPresence;
+
+static inline int a4dj_presence_update(A4DJPresence *p, int answer) /* returns 1 if "shown" changed */
+{
+    int before = p->shown;
+    if (answer > 0) {
+        p->shown = 1;
+        p->absent = p->silent = 0;
+    } else if (answer == 0) {
+        p->silent = 0;
+        if (++p->absent >= A4DJ_HIDE_AFTER_ABSENT)
+            p->shown = 0;
+    } else if (++p->silent >= A4DJ_HIDE_AFTER_SILENT) {
+        p->shown = 0;
+    }
+    return p->shown != before;
 }
 
 #endif

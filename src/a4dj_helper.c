@@ -7,6 +7,9 @@
  * that every input packet is answered by an output packet of the same length) comes from the
  * open-source Linux driver snd-usb-caiaq by Daniel Mack and others (GPL), so this file is GPL too.
  *
+ * Modified 2026-12-31: streams only while something uses the device, accepts only Core Audio as a client, deeper USB queues, lost audio is replaced by silence so the
+ * timeline keeps up with real time, clean stop on SIGTERM, recovery when the box does not answer.
+ *
  * It runs as a launchd daemon. It streams audio to and from the USB device, keeps that audio in
  * shared memory, and hands the Core Audio driver a handle to that memory over XPC.
  */
@@ -16,12 +19,15 @@
 #endif
 #include <math.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pwd.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -55,8 +61,20 @@
 #define PKT_BYTES 160
 #define PKTS 8
 #define IN_PKT_LEN 512
-#define N_IN 16
-#define N_OUT 32
+#define N_IN 64
+#define N_OUT 128
+#define LOST_LIMIT 64 /* frames: arrivals this late for a whole window mean audio was lost, not delayed */
+
+#define QUEUE_HIGH 12  /* output transfers of 1 ms waiting at all times: more than this is needless latency */
+#define QUEUE_TARGET 8
+
+static volatile sig_atomic_t g_stop;
+static int g_want;    /* 1 while Core Audio is using the device; set by the XPC side, read by the USB thread */
+static int g_present; /* 1 while the box is plugged in; set by the USB thread, read by the XPC side */
+static libusb_context *g_ctx;
+#define HOLD_SECONDS 5.0    /* keep streaming this long after the last use, so short pauses do not restart it */
+#define REPORT_SECONDS 300.0
+static int g_no_reply;
 
 static void logf_(const char *fmt, ...)
 {
@@ -80,6 +98,7 @@ typedef struct {
     uint64_t rows_checked, check_bad, bit7;
     uint64_t in_resubmit_fail;
     uint64_t in_packets, in_data_packets, in_bad_status;
+    uint64_t lost_frames, lost_events;
     uint64_t out_ok, out_fail, out_cb_err, out_no_slot;
     int out_fail_code;
 } Stats;
@@ -154,7 +173,9 @@ typedef struct {
  * The helper plays frame N when frame N + OUT_DELAY_FRAMES has just arrived. That keeps playback a safe distance
  * behind what the driver has already written, however much the arrival times wander.
  */
+#ifndef OUT_DELAY_FRAMES
 #define OUT_DELAY_FRAMES 512
+#endif
 
 static void pipe_publish(OutPipe *p)
 {
@@ -248,7 +269,6 @@ typedef struct {
 
 typedef struct Engine {
     A4DJShared *shm;
-    libusb_context *ctx;
     libusb_device_handle *h;
     struct libusb_transfer *in_t[N_IN];
     struct libusb_transfer *out_t[N_OUT];
@@ -259,6 +279,9 @@ typedef struct Engine {
     volatile int running, failed;
     int in_dead[N_IN]; /* input transfers that could not be resubmitted yet; retried from the main loop */
     int pending;
+    /* a stall leaves extra output queued ahead of the box for good, heard as added latency: watch it and trim it */
+    int out_queued, q_min, q_n, q_drop, q_last;
+    uint64_t q_trimmed;
     uint64_t f_in;
     int pipe_started;
     OutPipe pipe;
@@ -286,6 +309,7 @@ static void LIBUSB_CALL out_cb(struct libusb_transfer *t)
     Engine *e = s->e;
     e->pending--;
     e->out_busy[s->idx] = 0;
+    e->out_queued--;
     if (t->status != LIBUSB_TRANSFER_COMPLETED && t->status != LIBUSB_TRANSFER_CANCELLED)
         e->st.out_cb_err++;
 }
@@ -314,12 +338,26 @@ static void send_reply(Engine *e, const unsigned lens[PKTS])
             total += shifted[i];
         }
     }
+    if (e->q_n == 0 || e->out_queued < e->q_min)
+        e->q_min = e->out_queued;
+    if (++e->q_n >= 1000) { /* about a second */
+        e->q_last = e->q_min;
+        if (e->q_min > QUEUE_HIGH)
+            e->q_drop = e->q_min - QUEUE_TARGET;
+        e->q_n = 0;
+    }
+    if (e->q_drop > 0) {
+        e->q_drop--;
+        e->q_trimmed++;
+        return;
+    }
     libusb_fill_iso_transfer(t, e->h, EP_ISO_OUT, e->out_buf[idx], (int)total, PKTS, out_cb, &e->out_slot[idx], 0);
     for (int i = 0; i < PKTS; i++)
         t->iso_packet_desc[i].length = shifted[i];
     int r = libusb_submit_transfer(t);
     if (r == 0) {
         e->out_busy[idx] = 1;
+        e->out_queued++;
         e->pending++;
         e->st.out_ok++;
     } else {
@@ -334,6 +372,31 @@ static void send_reply(Engine *e, const unsigned lens[PKTS])
  * time constant of about half a second) instead of being published directly. Core Audio schedules from this
  * clock, so it must not wobble.
  */
+/*
+ * USB audio that never arrived leaves the frame count behind real time, for good. Left alone, the published clock
+ * falls further and further into the past and the Core Audio driver stops using it. So put silence in its place
+ * and move both directions on by the same amount.
+ */
+static void skip_lost(Engine *e, uint64_t lost)
+{
+    uint64_t n = lost < A4DJ_RING_FRAMES ? lost : A4DJ_RING_FRAMES;
+    for (uint64_t i = 0; i < n; i++)
+        memset(&e->shm->in_ring[((e->f_in + i) % A4DJ_RING_FRAMES) * A4DJ_CHANNELS], 0, A4DJ_CHANNELS * sizeof(float));
+    if (e->pipe_started) {
+        for (uint64_t i = 0; i < n; i++) {
+            int64_t f = e->pipe.next + (int64_t)i;
+            if (f >= 0)
+                memset(&e->shm->out_ring[((uint64_t)f % A4DJ_RING_FRAMES) * A4DJ_CHANNELS], 0, A4DJ_CHANNELS * sizeof(float));
+        }
+        e->pipe.next += (int64_t)lost;
+        pipe_publish(&e->pipe);
+    }
+    e->f_in += lost;
+    __atomic_store_n(&e->shm->in_frames, e->f_in, __ATOMIC_RELEASE);
+    e->st.lost_frames += lost;
+    e->st.lost_events++;
+}
+
 static void publish_clock(Engine *e)
 {
     double now = (double)mach_absolute_time();
@@ -356,14 +419,19 @@ static void publish_clock(Engine *e)
     e->win_n++;
 
     if (!e->locked) {
-        /* first second: put the line through the earliest arrivals, then start publishing */
-        if (e->win_n >= 1000) {
+        /* first half second: put the line through the earliest arrivals, then start publishing */
+        if (e->win_n >= 500) {
             e->base_host = pred + e->win_min * e->tpf;
             e->base_frame = e->f_in;
             e->locked = 1;
             e->win_n = 0;
             e->win_min = 1e18;
         }
+    } else if (e->win_n >= 100 && e->win_min > LOST_LIMIT) {
+        uint64_t lost = (uint64_t)e->win_min;
+        skip_lost(e, lost);
+        e->win_n = 0;
+        e->win_min = 1e18;
     } else if (e->win_n >= 500) {
         /* every half second: arrivals are late by a varying amount but never early by much, so the earliest
          * arrival in the window shows whether the line is ahead of or behind the box. Correct it by changing
@@ -430,7 +498,7 @@ static void LIBUSB_CALL in_cb(struct libusb_transfer *t)
         if (!e->pipe_started) {
             pipe_init(&e->pipe, e->shm, first_start);
             e->pipe_started = 1;
-            logf_("audio is flowing; settling the clock for a second");
+            logf_("audio is flowing; settling the clock");
         }
         if (e->locked && !__atomic_load_n(&e->shm->streaming, __ATOMIC_RELAXED)) {
             __atomic_store_n(&e->shm->streaming, 1, __ATOMIC_RELEASE);
@@ -474,6 +542,19 @@ static int bulk_reply(Engine *e, unsigned char want, unsigned char *buf, int *go
     return LIBUSB_ERROR_TIMEOUT;
 }
 
+/* Sent before every start of the stream, as the Linux driver does. */
+static int send_audio_params(Engine *e)
+{
+    unsigned char buf[64];
+    int n = 0;
+    unsigned char params[6] = {CMD_AUDIO_PARAMS, 0, 2, PKT_BYTES & 0xFF, PKT_BYTES >> 8, 1};
+    if (bulk_out(e, params, 6) != 0 || bulk_reply(e, CMD_AUDIO_PARAMS, buf, &n) != 0 || n < 2 || buf[1] != 1) {
+        logf_("audio parameters not acknowledged");
+        return -1;
+    }
+    return 0;
+}
+
 static int device_start(Engine *e)
 {
     int cfg = 0;
@@ -494,17 +575,25 @@ static int device_start(Engine *e)
     while (libusb_bulk_transfer(e->h, EP_CMD_IN, buf, 64, &n, 50) == 0) { /* drain */
     }
     unsigned char cmd = CMD_GET_DEVICE_INFO;
-    if (bulk_out(e, &cmd, 1) != 0 || bulk_reply(e, CMD_GET_DEVICE_INFO, buf, &n) != 0 || n < 15) {
+    int ok = 0;
+    for (int tries = 0; tries < 3 && !ok; tries++) {
+        if (tries > 0) {
+            libusb_clear_halt(e->h, EP_CMD_OUT);
+            libusb_clear_halt(e->h, EP_CMD_IN);
+        }
+        ok = bulk_out(e, &cmd, 1) == 0 && bulk_reply(e, CMD_GET_DEVICE_INFO, buf, &n) == 0 && n >= 15;
+    }
+    if (!ok) {
         logf_("no device info reply");
+        libusb_set_interface_alt_setting(e->h, 0, 0);
+        libusb_release_interface(e->h, 0);
+        if (++g_no_reply % 3 == 0) /* same effect as unplugging it and plugging it in again */
+            logf_("resetting the box: %s", libusb_error_name(libusb_reset_device(e->h)));
         return -1;
     }
+    g_no_reply = 0;
     if (buf[14] != 2) {
         logf_("unexpected data alignment %d", buf[14]);
-        return -1;
-    }
-    unsigned char params[6] = {CMD_AUDIO_PARAMS, 0, 2, PKT_BYTES & 0xFF, PKT_BYTES >> 8, 1};
-    if (bulk_out(e, params, 6) != 0 || bulk_reply(e, CMD_AUDIO_PARAMS, buf, &n) != 0 || n < 2 || buf[1] != 1) {
-        logf_("audio parameters not acknowledged");
         return -1;
     }
     unsigned char io[2] = {0x05, 2};
@@ -512,31 +601,66 @@ static int device_start(Engine *e)
     return 0;
 }
 
-/* One streaming session: returns when the device goes away or stops delivering audio. */
-static void run_session(A4DJShared *shm, double tpf)
+static void report(Engine *e)
+{
+    Stats *st = &e->st;
+    logf_("input peak %d; lost audio: %llu frames in %llu gaps; bad packets %llu; no free slot %llu", (int)g_peak, (unsigned long long)st->lost_frames,
+          (unsigned long long)st->lost_events, (unsigned long long)st->in_bad_status, (unsigned long long)st->out_no_slot);
+    logf_("stats: in %llu out ok %llu refused %llu (%s) input resubmit failures %llu check errors %llu underrun flags %llu, input timing: up to %.0f frames late and %.0f early",
+          (unsigned long long)st->in_data_packets, (unsigned long long)st->out_ok, (unsigned long long)st->out_fail,
+          st->out_fail ? libusb_error_name(st->out_fail_code) : "none", (unsigned long long)st->in_resubmit_fail, (unsigned long long)st->check_bad,
+          (unsigned long long)st->bit7, e->late_max, e->early_max);
+    logf_("latency: output delay %d frames, output queue %d ms, trimmed %llu ms", OUT_DELAY_FRAMES, e->q_last, (unsigned long long)e->q_trimmed);
+    g_peak = 0;
+    e->late_max = 0;
+    e->early_max = 0;
+}
+
+static int wanted(void)
+{
+    return __atomic_load_n(&g_want, __ATOMIC_ACQUIRE);
+}
+
+static int present(void)
+{
+    return __atomic_load_n(&g_present, __ATOMIC_ACQUIRE);
+}
+
+/* Sleep until something happens on USB, wake_engine() is called, or the time is up. */
+static void wait_events(double seconds)
+{
+    struct timeval tv;
+    tv.tv_sec = (time_t)seconds;
+    tv.tv_usec = (int)((seconds - (double)tv.tv_sec) * 1e6);
+    libusb_handle_events_timeout_completed(g_ctx, &tv, NULL);
+}
+
+static void wake_engine(void)
+{
+    libusb_context *c = __atomic_load_n(&g_ctx, __ATOMIC_ACQUIRE);
+    if (c)
+        libusb_interrupt_event_handler(c);
+}
+
+static void set_want(int want)
+{
+    if (__atomic_exchange_n(&g_want, want, __ATOMIC_ACQ_REL) != want)
+        wake_engine();
+}
+
+/* One stretch of audio: runs until nobody has used the device for HOLD_SECONDS, or something goes wrong.
+ * Returns 0 if the box can stay open for the next one. */
+static int stream(A4DJShared *shm, double tpf, libusb_device_handle *h)
 {
     Engine *e = (Engine *)calloc(1, sizeof *e);
     if (!e)
-        return;
+        return -1;
     e->shm = shm;
     e->tpf = tpf;
-
-    if (libusb_init(&e->ctx) != 0) {
+    e->h = h;
+    if (send_audio_params(e) != 0) {
         free(e);
-        return;
-    }
-    e->h = libusb_open_device_with_vid_pid(e->ctx, A4_VID, A4_PID);
-    if (!e->h) {
-        libusb_exit(e->ctx);
-        free(e);
-        return;
-    }
-    logf_("Audio 4 DJ found");
-    if (device_start(e) != 0) {
-        libusb_close(e->h);
-        libusb_exit(e->ctx);
-        free(e);
-        return;
+        return -1;
     }
 
     /* a new stream means a new timeline */
@@ -567,12 +691,14 @@ static void run_session(A4DJShared *shm, double tpf)
         libusb_set_iso_packet_lengths(e->in_t[i], IN_PKT_LEN);
         if (libusb_submit_transfer(e->in_t[i]) == 0)
             e->pending++;
+        else
+            e->in_dead[i] = 1;
     }
 
-    double last_report = now_seconds();
-    while (!e->failed && now_seconds() - e->last_data < 2.0) {
-        struct timeval tv = {0, 100000};
-        libusb_handle_events_timeout(e->ctx, &tv);
+    const char *why = NULL;
+    double last_report = now_seconds(), last_wanted = last_report;
+    while (!why) {
+        wait_events(0.1);
         for (int i = 0; i < N_IN; i++) {
             if (!e->in_dead[i])
                 continue;
@@ -586,21 +712,29 @@ static void run_session(A4DJShared *shm, double tpf)
                 e->failed = 1;
             }
         }
-        if (now_seconds() - last_report >= 30.0) {
-            last_report = now_seconds();
-            Stats *st = &e->st;
-            logf_("raw input peak %d", (int)g_peak); g_peak = 0;
-            logf_("stats: in %llu out ok %llu refused %llu (%s) input resubmit failures %llu check errors %llu underrun flags %llu, input timing: up to %.0f frames late and %.0f early",
-                  (unsigned long long)st->in_data_packets, (unsigned long long)st->out_ok, (unsigned long long)st->out_fail,
-                  st->out_fail ? libusb_error_name(st->out_fail_code) : "none", (unsigned long long)st->in_resubmit_fail, (unsigned long long)st->check_bad,
-                  (unsigned long long)st->bit7, e->late_max, e->early_max);
-            e->late_max = 0;
-            e->early_max = 0;
+        double now = now_seconds();
+        if (wanted())
+            last_wanted = now;
+        if (now - last_report >= REPORT_SECONDS) {
+            last_report = now;
+            report(e);
         }
+        if (g_stop)
+            why = "service is stopping";
+        else if (!present())
+            why = "unplugged";
+        else if (e->failed)
+            why = "device error, see the line above";
+        else if (now - e->last_data >= 2.0)
+            why = "no audio for 2 s";
+        else if (now - last_wanted >= HOLD_SECONDS)
+            why = "not in use";
     }
-    logf_("stream stopped (%s)", e->failed ? "device error, see the line above" : "no audio for 2 s");
-
+    int healthy = !e->failed && present() && now_seconds() - e->last_data < 2.0;
     __atomic_store_n(&shm->streaming, 0, __ATOMIC_RELEASE);
+    report(e);
+    logf_("stream stopped (%s)", why);
+
     e->running = 0;
     for (int i = 0; i < N_IN; i++)
         libusb_cancel_transfer(e->in_t[i]);
@@ -608,26 +742,56 @@ static void run_session(A4DJShared *shm, double tpf)
         if (e->out_busy[i])
             libusb_cancel_transfer(e->out_t[i]);
     double settle = now_seconds();
-    while (e->pending > 0 && now_seconds() - settle < 2.0) {
-        struct timeval tv = {0, 50000};
-        libusb_handle_events_timeout(e->ctx, &tv);
+    while (e->pending > 0 && now_seconds() - settle < 2.0)
+        wait_events(0.05);
+    if (e->pending > 0) {
+        logf_("%d transfers never came back", e->pending); /* they still point at this memory: leave it alone */
+        return -1;
     }
-    libusb_set_interface_alt_setting(e->h, 0, 0);
-    libusb_release_interface(e->h, 0);
-    if (e->pending == 0) {
-        for (int i = 0; i < N_IN; i++) {
-            libusb_free_transfer(e->in_t[i]);
-            free(e->in_buf[i]);
-        }
-        for (int i = 0; i < N_OUT; i++) {
-            libusb_free_transfer(e->out_t[i]);
-            free(e->out_buf[i]);
-        }
+    for (int i = 0; i < N_IN; i++) {
+        libusb_free_transfer(e->in_t[i]);
+        free(e->in_buf[i]);
     }
-    libusb_close(e->h);
-    libusb_exit(e->ctx);
-    if (e->pending == 0)
-        free(e);
+    for (int i = 0; i < N_OUT; i++) {
+        libusb_free_transfer(e->out_t[i]);
+        free(e->out_buf[i]);
+    }
+    free(e);
+    return healthy ? 0 : -1;
+}
+
+/* The box is plugged in: open it and stream whenever somebody uses it. Returns when it goes away or misbehaves. */
+static void run_session(A4DJShared *shm, double tpf)
+{
+    Engine setup;
+    memset(&setup, 0, sizeof setup);
+    setup.h = libusb_open_device_with_vid_pid(g_ctx, A4_VID, A4_PID);
+    if (!setup.h)
+        return;
+    logf_("Audio 4 DJ found");
+    if (device_start(&setup) == 0) {
+        logf_("ready");
+        while (!g_stop && present()) {
+            if (!wanted())
+                wait_events(1.0);
+            else if (stream(shm, tpf, setup.h) != 0)
+                break;
+        }
+        libusb_set_interface_alt_setting(setup.h, 0, 0);
+        libusb_release_interface(setup.h, 0);
+    }
+    libusb_close(setup.h);
+}
+
+static int LIBUSB_CALL plug_event(libusb_context *ctx, libusb_device *dev, libusb_hotplug_event event, void *user)
+{
+    (void)ctx;
+    (void)dev;
+    (void)user;
+    int in = event == LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED;
+    __atomic_store_n(&g_present, in, __ATOMIC_RELEASE);
+    logf_(in ? "box plugged in" : "box unplugged");
+    return 0;
 }
 
 typedef struct {
@@ -662,11 +826,28 @@ static void *engine_thread(void *arg)
 {
     EngineArgs *a = (EngineArgs *)arg;
     raise_priority();
+    libusb_context *c = NULL;
+    while (libusb_init(&c) != 0)
+        sleep(1);
+    __atomic_store_n(&g_ctx, c, __ATOMIC_RELEASE);
+    int r = libusb_hotplug_register_callback(c, LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED | LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT, LIBUSB_HOTPLUG_ENUMERATE,
+                                             A4_VID, A4_PID, LIBUSB_HOTPLUG_MATCH_ANY, plug_event, NULL, NULL);
+    if (r != 0) {
+        logf_("cannot watch for the box: %s", libusb_error_name(r));
+        _exit(1); /* launchd starts the service again */
+    }
     for (;;) {
-        run_session(a->shm, a->tpf);
+        if (present())
+            run_session(a->shm, a->tpf);
+        if (g_stop)
+            _exit(0);
         if (a->once)
             return NULL;
-        sleep(1); /* device not there, or it went away: look again in a second */
+        /* not there, or it went wrong: wait for a plug event, or at least a second before trying again */
+        double t = now_seconds();
+        int was = present();
+        while (!g_stop && present() == was && now_seconds() - t < 1.0)
+            wait_events(1.0);
     }
 }
 
@@ -698,24 +879,64 @@ static double host_ticks_per_frame(void)
 static A4DJShared *gShm;
 static xpc_object_t gShmObject;
 
+static void *gUser; /* the connection that last said whether the device is in use (main queue only) */
+
 static void handle_peer(xpc_connection_t peer)
 {
     xpc_connection_set_event_handler(peer, ^(xpc_object_t msg) {
         if (xpc_get_type(msg) == XPC_TYPE_DICTIONARY) {
+            gUser = (void *)peer;
+            set_want(xpc_dictionary_get_int64(msg, "io") != 0);
             xpc_object_t reply = xpc_dictionary_create_reply(msg);
             if (reply) {
                 xpc_dictionary_set_value(reply, "shm", gShmObject);
                 xpc_dictionary_set_int64(reply, "pid", (int64_t)getpid());
+                xpc_dictionary_set_int64(reply, "present", present());
                 xpc_connection_send_message(peer, reply);
                 xpc_release(reply);
             }
+        } else if (xpc_get_type(msg) == XPC_TYPE_ERROR && gUser == (void *)peer) {
+            gUser = NULL; /* Core Audio went away (it restarts now and then): nobody is using the box */
+            set_want(0);
         }
     });
     xpc_connection_resume(peer);
 }
 
+/* The memory handed out carries live audio from the inputs, so only Core Audio's own account (and root) gets it. */
+static int peer_allowed(xpc_connection_t peer)
+{
+    uid_t uid = xpc_connection_get_euid(peer);
+    struct passwd *pw = getpwnam("_coreaudiod");
+    if (uid == 0 || (pw != NULL && uid == pw->pw_uid))
+        return 1;
+    static int told;
+    if (told++ < 20)
+        logf_("refused a connection from process %d (user %d)", (int)xpc_connection_get_pid(peer), (int)uid);
+    return 0;
+}
+
+static void refuse_peer(xpc_connection_t peer)
+{
+    xpc_connection_set_event_handler(peer, ^(xpc_object_t msg) {
+        (void)msg;
+    });
+    xpc_connection_resume(peer);
+    xpc_connection_cancel(peer);
+}
+
+static void on_term(int sig)
+{
+    (void)sig;
+    g_stop = 1; /* the USB thread wakes at least once a second and sees it */
+}
+
 int main(void)
 {
+    struct stat sb;
+    if (fstat(STDERR_FILENO, &sb) == 0 && S_ISREG(sb.st_mode) && sb.st_size > 1000000)
+        (void)ftruncate(STDERR_FILENO, 0); /* do not let the log grow for ever */
+    signal(SIGTERM, on_term); /* leave the box in a state it can be started from again */
     gShm = shm_create();
     if (!gShm) {
         logf_("could not create shared memory");
@@ -742,6 +963,10 @@ int main(void)
     }
     xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
         if (xpc_get_type(peer) == XPC_TYPE_CONNECTION) {
+            if (!peer_allowed((xpc_connection_t)peer)) {
+                refuse_peer((xpc_connection_t)peer);
+                return;
+            }
             logf_("driver connected");
             handle_peer((xpc_connection_t)peer);
         }

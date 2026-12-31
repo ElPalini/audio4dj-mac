@@ -1,5 +1,6 @@
 #!/bin/bash
-# a4dj-uninstaller-version: 2
+# a4dj-uninstaller-version: 3
+# Modified 2026-12-31: also removes the settings app and the presets.
 # Removes the Audio 4 DJ driver, its helper service and the self-test from this Mac.
 # It asks for your Mac password once. Your audio may cut out for a second while macOS restarts its audio service.
 
@@ -13,6 +14,9 @@ sudo rm -f /Library/LaunchDaemons/com.saintdesign.audio4dj.helper.plist
 sudo rm -f /usr/local/libexec/a4dj-helper /usr/local/bin/a4dj-selftest
 sudo rm -f /var/log/a4dj-helper.log
 rm -f /tmp/a4dj_selftest.dat
+
+# the settings app and the ready-built presets
+sudo rm -rf "/Applications/Audio 4 DJ Settings.app" /usr/local/libexec/audio4dj
 
 # the driver itself, then restart the audio service so macOS forgets the device
 sudo rm -rf /Library/Audio/Plug-Ins/HAL/Audio4DJ.driver

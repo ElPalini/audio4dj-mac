@@ -1,84 +1,95 @@
-# audio4dj-mac
-An AI assisted driver to resurrect the Audio 4 audio interface for Mac Silicon
+# Audio 4 DJ driver for Macs (Intel and Apple Silicon)
 
-# Audio 4 DJ driver for Apple Silicon Macs
+A free, open-source driver that makes the Native Instruments **Audio 4 DJ** work on modern macOS, where NI's own driver no longer runs. It shows up as a normal 4 in / 4 out sound card for Traktor and other audio apps.
 
-A free, open-source driver that gets the Native Instruments Audio 4 DJ working on M1, M2, M3 and later Macs.
+This is a modified version of [bverkron/audio4dj-mac](https://github.com/bverkron/audio4dj-mac), which builds on [dommoir/audio4dj-mac](https://github.com/dommoir/audio4dj-mac). Like those, it was made with AI assistance.
 
-NI stopped supporting the Audio 4 DJ before Apple Silicon arrived, so the box has no driver on modern Macs. This one makes it show up as a normal 4 in / 4 out sound card that Traktor, Ableton, Logic and anything else on the Mac can use.
+**Provided as is.** A hobby project with no warranty and no promise of support. Not made, endorsed or supported by Native Instruments; their product names are used only to say which hardware this works with.
 
-## Provided as is
+## What this version adds
 
-This is a hobby project, shared with the DJ community in case it helps. It comes with no warranty and no promise of support. Use it at your own risk.
+- Intel Macs
+- No Homebrew needed: libusb is included and built in
+- Fix for silent output when the Mac loses USB audio data under load
+- Much lower latency, with three presets and a small settings app to switch between them
+- USB audio runs only while an app uses the device
+- The device is listed only while it is plugged in
+- Only macOS's own audio service can connect to the background service
+- The box is reset automatically if it stops answering
 
-It has been tested on one Mac: an M3 MacBook Pro running macOS Sonoma 14.6, playing through Traktor. It may work on other Apple Silicon Macs and macOS versions, or it may not. macOS 15 (Sequoia) and later may refuse to load it, because they are stricter about how audio drivers are signed.
+## Tested on
 
-This project is not made, endorsed or supported by Native Instruments. "Native Instruments", "Audio 4 DJ" and "Traktor" are their trademarks, used here only to say which hardware this works with.
+| Mac | macOS | Result |
+| --- | --- | --- |
+| MacBook Pro mid 2014, Intel | Sequoia 15.8.5 (OpenCore Legacy Patcher) | Works with Traktor Pro 4, including timecode vinyl with scratch control. 30 minutes without crackles on the `normal` preset with a 128 sample buffer |
+| Apple Silicon | - | This version builds but has not been run. The versions it is based on were used on M1 and M3 |
 
-## What works
+The `fast` preset has not had a long test yet. The automatic reset of a box that stops answering has only been tested against a simulated one.
 
-- Audio 4 DJ appears in Audio MIDI Setup and in your apps as "Audio 4 DJ"
-- 4 outputs and 4 inputs at 44.1 kHz, 24-bit
-- Clean playback, tested in Traktor
-- Plug and unplug: the driver picks the box up again when you reconnect it
+Reports from other Macs are welcome, especially Apple Silicon.
 
-Not done yet: 48 kHz and other sample rates, the box's MIDI and controls, and a lower-latency setting. 
+## Not supported
 
-Timecode vinyl has not been tested... anyone that does have access to it can you let me know if it works?
-
-## What you need
-
-- An Apple Silicon Mac (M1 or later)
-- Apple's Command Line Tools. In Terminal, run `xcode-select --install` and follow the prompts.
-- Homebrew from [brew.sh](https://brew.sh), then run `brew install libusb`
+Sample rates other than 44.1 kHz, and the box's MIDI ports.
 
 ## Install
 
-1. Plug in the Audio 4 DJ.
-2. Open Terminal and run:
+You need Apple's Command Line Tools. In Terminal, run `xcode-select --install` once.
 
-```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/bverkron/audio4dj-mac/main/install_a4dj.sh)"
-```
+1. Quit your DJ software, turn the volume down and plug in the Audio 4 DJ, directly rather than through a hub.
+2. Download this repository (**Code > Download ZIP**) and unzip it.
+3. In Terminal, go to the unzipped folder and run:
 
-3. Enter your Mac password when asked. Your Mac's sound cuts out for a second while macOS restarts its audio service.
+   ```bash
+   bash install_a4dj.sh
+   ```
 
-This runs a script that uses `sudo`. To read it first, download the repository and run `bash install_a4dj.sh` instead.
+4. Type your Mac password when asked. Sound cuts out for a second, then a 10 second self-test plays a quiet tone.
+5. Choose **Audio 4 DJ** in your DJ software and set it to 44100 Hz.
 
-The installer builds the driver on your Mac, installs it, then runs a 10-second self-test. You should see "found the Audio 4 DJ device" and audio frames counted. If you have a cable looping an output back into an input, it also checks that audio for glitches. Without a cable, "the inputs are live but quiet" is normal.
+The script uses `sudo` to install a background service (which runs as root) and an audio driver. Please read it before you run it.
 
-Then choose "Audio 4 DJ" as the audio device in your DJ software.
+Prefer double-clicking? Open `Install.command` instead of steps 3 and 4. macOS blocks it the first time because it is not signed; allow it under **System Settings > Privacy & Security > Open Anyway**.
+
+### Latency presets
+
+Open **Audio 4 DJ Settings** in your Applications folder and pick one, with your DJ software closed. Or run `bash install_a4dj.sh fast` (or `normal`, `safe`).
+
+| Preset | Reserve in the driver, in + out |
+| --- | --- |
+| `fast` | about 8 ms |
+| `normal` | about 12 ms |
+| `safe` | about 41 ms |
+
+The buffer in your DJ software counts on top, twice for timecode. 128 samples is a good start. If you hear crackles, go one step back. Test before you play in public.
 
 ## Uninstall
 
-Run:
+Choose **Uninstall the driver** in Audio 4 DJ Settings, or run:
 
 ```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/bverkron/audio4dj-mac/main/uninstall_a4dj.sh)"
+bash uninstall_a4dj.sh
 ```
-
-It removes the driver, its background service and everything else the installer added.
 
 ## If something goes wrong
 
-- **The device does not appear:** restart the Mac with the Audio 4 DJ plugged in, then check Audio MIDI Setup.
-- **No sound:** check the helper's log with `tail -n 30 /var/log/a4dj-helper.log`. You should see "Audio 4 DJ found" and "clock settled". If nothing has been logged, unplug the box and plug it in again.
-- **Re-run the self-test at any time:** `/usr/local/bin/a4dj-selftest 10`
+- **Not in the list:** unplug the box, plug it in again and wait a few seconds.
+- **No sound:** run `tail -n 30 /var/log/a4dj-helper.log`. While audio plays you should see "clock settled". "refused a connection" means the access check turned something away; please report that line.
+- **Crackles:** the "lost audio" figure in the log shows how much data went missing. It is written every five minutes and when playback ends.
+- **Self-test:** `/usr/local/bin/a4dj-selftest 10`
 
-If you report a problem, include your Mac model, your macOS version, and those two files: `/var/log/a4dj-helper.log` and `/tmp/a4dj_selftest.dat`. No promises, but it helps.
+In a report, include your Mac model, macOS version and the log.
 
 ## How it works
 
-There are three parts:
-
-- **A background service** (`a4dj-helper`) owns the USB connection to the box. It streams audio both ways and keeps the box's clock.
-- **A Core Audio driver** (`Audio4DJ.driver`) presents the box to macOS. It swaps audio with the service through shared memory.
-- **A self-test** (`a4dj-selftest`) plays a tone and records the inputs to check the whole chain.
-
-The source for all three is in `src/`. The installer downloads those files and builds them on your Mac.
+- `a4dj-helper`, a background service, talks to the box over USB.
+- `Audio4DJ.driver`, a Core Audio plug-in, presents it to macOS. The two share audio through shared memory. There is no kernel extension.
+- `a4dj-selftest` checks the whole chain.
 
 ## Credits and licence
 
-The Audio 4 DJ's USB protocol was worked out from the Linux driver snd-usb-caiaq by Daniel Mack and contributors. Without it this would not exist.
+The USB protocol comes from the Linux driver snd-usb-caiaq by Daniel Mack and contributors. The Mac driver is by dommoir, with later work by bverkron.
 
-Because of that, this project is released under the GNU General Public License, version 2 or later. You are free to use, share and change it. If you share a changed version, it must stay under the same licence with its source available.
+GNU General Public License, version 2 or later, see [LICENSE](LICENSE). If you share a changed version, keep it under the same licence and include the source.
+
+`libusb/` holds the parts of [libusb](https://libusb.info) 1.0.29 needed on macOS (LGPL-2.1-or-later, see [libusb/COPYING](libusb/COPYING)). One change: `libusb/libusb/os/darwin_usb.c` gives the USB event thread real-time priority.

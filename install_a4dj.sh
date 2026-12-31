@@ -1,80 +1,94 @@
 #!/bin/bash
-# a4dj-installer-version: 10
 # Builds and installs the Audio 4 DJ driver and its helper service on this Mac, then runs a self-test.
-# It asks for your Mac password once. Your audio may cut out for a second while macOS restarts its audio service.
+# Usage: bash install_a4dj.sh [fast|normal|safe]
+#
+# Based on install_a4dj.sh from https://github.com/bverkron/audio4dj-mac (GPL-2.0-or-later).
+# Modified 2026-12-31: Intel support, bundled libusb (no Homebrew needed), latency presets, settings app.
 set -e
 
-# what this needs before it can build anything
-if [ "$(uname -m)" != "arm64" ]; then
-    echo "This driver is for Apple Silicon Macs (M1 or later). This Mac is $(uname -m)."
-    exit 1
+PRESET="$1"
+if [ -z "$PRESET" ]; then # keep the current setting when updating
+    PRESET="$(cat /usr/local/libexec/audio4dj/current 2>/dev/null || true)"
 fi
-if ! xcode-select -p >/dev/null 2>&1 || ! command -v clang >/dev/null 2>&1; then
+case "$PRESET" in
+    fast|normal|safe) ;;
+    "") PRESET=normal ;;
+    *) echo "Unknown preset: $PRESET (use fast, normal or safe)"; exit 1 ;;
+esac
+flags() { # latency preset -> build settings, in frames at 44.1 kHz
+    case "$1" in
+        fast)   echo "-DkInputSafetyOffset=192 -DkOutputSafetyOffset=64 -DOUT_DELAY_FRAMES=96" ;;
+        normal) echo "-DkInputSafetyOffset=256 -DkOutputSafetyOffset=128 -DOUT_DELAY_FRAMES=128" ;;
+        safe)   echo "-DkInputSafetyOffset=1024 -DkOutputSafetyOffset=256 -DOUT_DELAY_FRAMES=512" ;;
+    esac
+}
+
+ARCH="$(uname -m)"
+case "$ARCH" in
+    x86_64|arm64) ;;
+    *) echo "This driver is for Intel and Apple Silicon Macs. This one is $ARCH."; exit 1 ;;
+esac
+if ! xcode-select -p >/dev/null 2>&1; then
     echo "Apple's Command Line Tools are needed first. Run this, follow the prompts, then run the installer again:"
     echo "    xcode-select --install"
     exit 1
 fi
-if [ ! -f /opt/homebrew/include/libusb-1.0/libusb.h ] || [ ! -f /opt/homebrew/lib/libusb-1.0.dylib ]; then
-    echo "libusb is needed first. Install Homebrew from https://brew.sh, then run this and run the installer again:"
-    echo "    brew install libusb"
-    exit 1
-fi
 
-
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK="$(mktemp -d)"
-
-# use the src folder next to this script if there is one, otherwise download it
-SRC=""
-if [ -n "${BASH_SOURCE[0]}" ]; then # empty when run by the one-line command
-    SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/src"
-fi
-if [ ! -f "$SRC/a4dj_helper.c" ]; then
-    echo "Downloading the source..."
-    curl -fsSL https://github.com/bverkron/audio4dj-mac/archive/refs/heads/main.tar.gz -o "$WORK/repo.tar.gz"
-    tar -xzf "$WORK/repo.tar.gz" -C "$WORK"
-    SRC="$WORK/audio4dj-mac-main/src"
-fi
-
-cp "$SRC"/*.c "$SRC"/*.h "$SRC"/Info.plist "$WORK"/
-cp "$SRC"/com.saintdesign.audio4dj.helper.plist "$WORK"/helper.plist
+trap 'rm -rf "$WORK"' EXIT
+cp "$HERE"/src/* "$HERE"/app/* "$WORK"/
+cp -R "$HERE"/libusb "$WORK"/libusb
 cd "$WORK"
 
-echo "Building..."
-clang -O2 -Wall -o a4dj-helper a4dj_helper.c -I/opt/homebrew/include/libusb-1.0 -L/opt/homebrew/lib -lusb-1.0 -lm
-clang -O2 -Wall -o a4dj-selftest a4dj_selftest.c -framework CoreAudio -framework CoreFoundation -lm
-mkdir -p Audio4DJ.driver/Contents/MacOS
-cp Info.plist Audio4DJ.driver/Contents/Info.plist
-clang -O2 -Wall -bundle -arch arm64 -o Audio4DJ.driver/Contents/MacOS/Audio4DJ A4DJDriver.c -framework CoreAudio -framework CoreFoundation
-codesign --force --sign - a4dj-helper
+CC="${CC:-clang -arch $ARCH}"
+echo "Building for $ARCH (this can take a minute) ..."
+U=libusb/libusb
+for f in core descriptor hotplug io strerror sync os/darwin_usb os/events_posix os/threads_posix; do
+    $CC -O2 -w -c -Ilibusb/Xcode -I$U -I$U/os -o "$(basename $f).o" $U/$f.c
+done
+mkdir out
+for P in fast normal safe; do
+    D=out/$P/Audio4DJ.driver/Contents
+    mkdir -p $D/MacOS
+    cp Info.plist $D/Info.plist
+    $CC -O2 -w $(flags $P) -o out/$P/a4dj-helper a4dj_helper.c *.o -I$U -framework IOKit -framework CoreFoundation -framework Security -lm
+    $CC -O2 -w $(flags $P) -bundle -o $D/MacOS/Audio4DJ A4DJDriver.c -framework CoreAudio -framework CoreFoundation
+done
+$CC -O2 -w -o a4dj-selftest a4dj_selftest.c -framework CoreAudio -framework CoreFoundation -lm
+[ -n "$BUILD_ONLY" ] && { cp -R out/* a4dj-selftest "$BUILD_ONLY"/; exit 0; }
+for P in fast normal safe; do
+    codesign --force --sign - out/$P/a4dj-helper
+    codesign --force --sign - out/$P/Audio4DJ.driver
+done
 codesign --force --sign - a4dj-selftest
-codesign --force --sign - Audio4DJ.driver
+APP="Audio 4 DJ Settings.app"
+osacompile -o "$APP" settings.applescript || echo "(The settings app could not be built. The driver works without it.)"
 
-echo "Installing (your Mac password may be asked for)..."
-sudo mkdir -p /usr/local/libexec /usr/local/bin
-sudo cp a4dj-helper /usr/local/libexec/a4dj-helper
-sudo chown root:wheel /usr/local/libexec/a4dj-helper
-sudo chmod 755 /usr/local/libexec/a4dj-helper
-sudo cp a4dj-selftest /usr/local/bin/a4dj-selftest
-sudo chmod 755 /usr/local/bin/a4dj-selftest
-sudo cp helper.plist /Library/LaunchDaemons/com.saintdesign.audio4dj.helper.plist
-sudo chown root:wheel /Library/LaunchDaemons/com.saintdesign.audio4dj.helper.plist
-sudo chmod 644 /Library/LaunchDaemons/com.saintdesign.audio4dj.helper.plist
-sudo launchctl bootout system/com.saintdesign.audio4dj.helper 2>/dev/null || true
-sudo launchctl bootstrap system /Library/LaunchDaemons/com.saintdesign.audio4dj.helper.plist
-
-sudo rm -rf /Library/Audio/Plug-Ins/HAL/Audio4DJ.driver
-sudo cp -R Audio4DJ.driver /Library/Audio/Plug-Ins/HAL/
-sudo chown -R root:wheel /Library/Audio/Plug-Ins/HAL/Audio4DJ.driver
-sudo killall coreaudiod || true
+echo "Installing with latency preset: $PRESET"
+echo "Type your Mac password if asked. Nothing shows while you type."
+BASE=/usr/local/libexec/audio4dj
+sudo mkdir -p /usr/local/bin "$BASE"
+sudo rm -rf "$BASE/fast" "$BASE/normal" "$BASE/safe"
+sudo cp -R out/fast out/normal out/safe "$BASE/"
+sudo cp com.saintdesign.audio4dj.helper.plist "$BASE/"
+sudo install -m 755 a4dj-setup "$BASE/a4dj-setup"
+sudo install -m 755 a4dj-selftest /usr/local/bin/a4dj-selftest
+sudo chown -R root:wheel "$BASE" /usr/local/bin/a4dj-selftest
+sudo chmod -R go-w "$BASE"
+if [ -d "$APP" ]; then
+    sudo rm -rf "/Applications/$APP"
+    sudo cp -R "$APP" /Applications/
+    sudo chown -R root:wheel "/Applications/$APP"
+fi
+sudo "$BASE/a4dj-setup" "$PRESET"
 
 echo ""
-echo "Installed. Waiting a few seconds for everything to start, then running the self-test (10 seconds)..."
+echo "Installed. In a few seconds a 10 second self-test plays a quiet tone..."
 sleep 8
-echo ""
-echo "--- helper log (last lines) ---"
-tail -n 8 /var/log/a4dj-helper.log 2>/dev/null || echo "(no helper log yet)"
-echo ""
-echo "--- self-test ---"
+echo "--- self-test (the Audio 4 DJ has to be plugged in) ---"
 /usr/local/bin/a4dj-selftest 10 || true
+echo "--- helper log ---"
+tail -n 15 /var/log/a4dj-helper.log 2>/dev/null || echo "(no helper log yet)"
 echo ""
-echo "If you report a problem, attach /tmp/a4dj_selftest.dat and /var/log/a4dj-helper.log."
+echo "To change the latency or uninstall, open \"Audio 4 DJ Settings\" in your Applications folder."

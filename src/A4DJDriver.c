@@ -3,10 +3,13 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
+ * Modified 2026-12-31: latency settings can be chosen when building; the device is listed only while the
+ * box is plugged in; the helper is told when the device is in use.
+ *
  * Publishes a 4 in / 4 out device at 44.1 kHz. The audio comes from and goes to the a4dj-helper
  * service (which owns the USB device) through shared memory that the helper hands over via XPC.
- * If the helper or the box is not there, the device still exists: inputs are silent and the
- * outputs are discarded.
+ * If the helper or the box goes away while in use, inputs are silent and outputs are discarded until
+ * the device disappears from the list a moment later.
  */
 
 #include <CoreAudio/AudioServerPlugIn.h>
@@ -16,6 +19,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "a4dj_shared.h"
 
@@ -43,10 +47,17 @@ enum {
 
 /* How far behind "now" the input is reliably there, and how far ahead the output must be written. Generous
  * to begin with; the helper logs the jitter it actually sees so these can be tightened. */
+#ifndef kInputSafetyOffset
 #define kInputSafetyOffset 1024
+#endif
+#ifndef kOutputSafetyOffset
 #define kOutputSafetyOffset 256
+#endif
+#ifndef OUT_DELAY_FRAMES
+#define OUT_DELAY_FRAMES 512
+#endif
 #define kInputLatency 128
-#define kOutputLatency 768 /* the helper adds a 512 frame delay on top of the box's own */
+#define kOutputLatency (OUT_DELAY_FRAMES + 256) /* the helper's delay on top of the box's own */
 
 static pthread_mutex_t gStateMutex = PTHREAD_MUTEX_INITIALIZER;
 static UInt32 gRefCount = 0;
@@ -62,6 +73,8 @@ static A4DJShared *gShm = NULL; /* shared memory with the helper, once connected
 static Float64 gZtsSample = -1.0;
 static UInt64 gZtsHost = 0;
 static UInt64 gZtsSeed = 0;
+static A4DJPresence gPresence;  /* gQueue only */
+static int gShown = 0;          /* copy of gPresence.shown for the other threads */
 static int64_t gShmPid = 0;     /* which helper process that memory belongs to */
 
 #ifndef A4DJ_NO_XPC
@@ -75,7 +88,27 @@ static dispatch_source_t gTimer = NULL;
 
 #ifndef A4DJ_NO_XPC
 
-/* Runs once a second on gQueue: connect to the helper if not connected, and notice if it restarted. */
+static void A4DJ_Presence(int answer)
+{
+    if (!a4dj_presence_update(&gPresence, answer))
+        return;
+    __atomic_store_n(&gShown, gPresence.shown, __ATOMIC_RELEASE);
+    if (!gPresence.shown) {
+        pthread_mutex_lock(&gStateMutex);
+        gIOCount = 0; /* Core Audio drops a device that disappears without stopping it first */
+        pthread_mutex_unlock(&gStateMutex);
+    }
+    A4LOG(gPresence.shown ? "box is there" : "box is gone");
+    AudioObjectPropertyAddress changed[2] = {
+        {kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+        {kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain}};
+    gHost->PropertiesChanged(gHost, kObjectID_PlugIn, 2, changed);
+}
+
+/*
+ * Runs on gQueue once a second, and whenever the device starts or stops being used: connect to the helper if not
+ * connected, tell it whether the device is in use, learn whether the box is there, and notice if it restarted.
+ */
 static void A4DJ_TryConnect(void)
 {
     if (gConn == NULL) {
@@ -94,12 +127,20 @@ static void A4DJ_TryConnect(void)
     }
     xpc_object_t msg = xpc_dictionary_create(NULL, NULL, 0);
     xpc_dictionary_set_string(msg, "cmd", "map");
+    pthread_mutex_lock(&gStateMutex);
+    xpc_dictionary_set_int64(msg, "io", gIOCount > 0 ? 1 : 0);
+    pthread_mutex_unlock(&gStateMutex);
     xpc_connection_send_message_with_reply(gConn, msg, gQueue, ^(xpc_object_t reply) {
-        if (xpc_get_type(reply) != XPC_TYPE_DICTIONARY)
+        if (xpc_get_type(reply) != XPC_TYPE_DICTIONARY) {
+            A4DJ_Presence(-1);
             return;
+        }
         int64_t pid = xpc_dictionary_get_int64(reply, "pid");
-        if (gShm != NULL && pid == gShmPid)
+        int there = xpc_dictionary_get_int64(reply, "present") != 0;
+        if (gShm != NULL && pid == gShmPid) {
+            A4DJ_Presence(there);
             return;
+        }
         xpc_object_t shm = xpc_dictionary_get_value(reply, "shm");
         if (shm == NULL)
             return;
@@ -109,6 +150,7 @@ static void A4DJ_TryConnect(void)
             gShmPid = pid;
             __atomic_store_n(&gShm, (A4DJShared *)region, __ATOMIC_RELEASE);
             A4LOG("connected to the helper");
+            A4DJ_Presence(there);
         }
     });
     xpc_release(msg);
@@ -372,13 +414,13 @@ static OSStatus PlugIn_Get(const AudioObjectPropertyAddress *a, UInt32 qs, const
     case kAudioObjectPropertyOwnedObjects:
     case kAudioPlugInPropertyDeviceList:
         ((AudioObjectID *)out)[0] = kObjectID_Device;
-        *size = sizeof(AudioObjectID);
+        *size = __atomic_load_n(&gShown, __ATOMIC_ACQUIRE) ? sizeof(AudioObjectID) : 0;
         *elem = sizeof(AudioObjectID);
         break;
     case kAudioPlugInPropertyTranslateUIDToDevice: {
         CFStringRef uid = (qs == sizeof(CFStringRef) && q != NULL) ? *(CFStringRef *)q : NULL;
         AudioObjectID result = kAudioObjectUnknown;
-        if (uid != NULL && CFStringCompare(uid, CFSTR(kDevice_UID), 0) == kCFCompareEqualTo)
+        if (uid != NULL && __atomic_load_n(&gShown, __ATOMIC_ACQUIRE) && CFStringCompare(uid, CFSTR(kDevice_UID), 0) == kCFCompareEqualTo)
             result = kObjectID_Device;
         PUT(AudioObjectID, result);
         break;
@@ -446,7 +488,7 @@ static OSStatus Device_Get(const AudioObjectPropertyAddress *a, uint8_t *out, UI
         PUT(UInt32, 0);
         break;
     case kAudioDevicePropertyDeviceIsAlive:
-        PUT(UInt32, 1);
+        PUT(UInt32, __atomic_load_n(&gShown, __ATOMIC_ACQUIRE) ? 1 : 0);
         break;
     case kAudioDevicePropertyDeviceIsRunning:
         pthread_mutex_lock(&gStateMutex);
@@ -684,8 +726,25 @@ static OSStatus A4DJ_StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID 
         gNumberTimeStamps = 0;
         gAnchorHostTime = mach_absolute_time();
     }
+    int first = gIOCount == 0;
     ++gIOCount;
     pthread_mutex_unlock(&gStateMutex);
+#ifndef A4DJ_NO_XPC
+    if (first) {
+        /* The helper streams only on demand. Give it a moment, so that audio starts on the box's own clock. */
+        dispatch_async(gQueue, ^{
+            A4DJ_TryConnect();
+        });
+        for (int i = 0; i < 250; i++) {
+            A4DJShared *s = __atomic_load_n(&gShm, __ATOMIC_ACQUIRE);
+            if (!__atomic_load_n(&gShown, __ATOMIC_ACQUIRE) || (s != NULL && __atomic_load_n(&s->streaming, __ATOMIC_ACQUIRE)))
+                break;
+            usleep(10000);
+        }
+    }
+#else
+    (void)first;
+#endif
     return 0;
 }
 
@@ -697,9 +756,18 @@ static OSStatus A4DJ_StopIO(AudioServerPlugInDriverRef inDriver, AudioObjectID i
     if (inDeviceObjectID != kObjectID_Device)
         return kAudioHardwareBadObjectError;
     pthread_mutex_lock(&gStateMutex);
+    int last = gIOCount == 1;
     if (gIOCount > 0)
         --gIOCount;
     pthread_mutex_unlock(&gStateMutex);
+#ifndef A4DJ_NO_XPC
+    if (last)
+        dispatch_async(gQueue, ^{
+            A4DJ_TryConnect();
+        });
+#else
+    (void)last;
+#endif
     return 0;
 }
 

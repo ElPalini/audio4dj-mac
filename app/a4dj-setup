@@ -1,0 +1,53 @@
+#!/bin/bash
+# Installed as /usr/local/libexec/audio4dj/a4dj-setup. Puts one of the ready-built latency presets in place,
+# or removes everything. Runs as root: a4dj-setup fast|normal|safe|uninstall
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -e
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+BASE=/usr/local/libexec/audio4dj
+HELPER=/usr/local/libexec/a4dj-helper
+SELFTEST=/usr/local/bin/a4dj-selftest
+APP="/Applications/Audio 4 DJ Settings.app"
+HAL=/Library/Audio/Plug-Ins/HAL
+LABEL=com.saintdesign.audio4dj.helper
+PL=/Library/LaunchDaemons/$LABEL.plist
+LOG=/var/log/a4dj-helper.log
+
+stop_helper() {
+    launchctl bootout system/$LABEL 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do # it hands the box back before it exits
+        launchctl print system/$LABEL >/dev/null 2>&1 || return 0
+        sleep 1
+    done
+}
+
+main() {
+    [ "$(id -u)" = 0 ] || { echo "This has to run as root (sudo)."; exit 1; }
+    case "$1" in
+    fast|normal|safe)
+        [ -x "$BASE/$1/a4dj-helper" ] && [ -d "$BASE/$1/Audio4DJ.driver" ] || { echo "Preset $1 is missing. Please run the installer again."; exit 1; }
+        stop_helper
+        mkdir -p "$HAL"
+        install -m 755 "$BASE/$1/a4dj-helper" "$HELPER"
+        install -m 644 "$BASE/$LABEL.plist" "$PL"
+        rm -rf "$HAL/Audio4DJ.driver"
+        cp -R "$BASE/$1/Audio4DJ.driver" "$HAL/"
+        chown -R root:wheel "$HAL/Audio4DJ.driver" "$HELPER" "$PL"
+        echo "$1" > "$BASE/current"
+        launchctl bootstrap system "$PL"
+        killall coreaudiod 2>/dev/null || true
+        ;;
+    uninstall)
+        stop_helper
+        rm -f "$PL" "$HELPER" "$SELFTEST" "$LOG"
+        rm -rf "$HAL/Audio4DJ.driver" "$APP" "$BASE"
+        killall coreaudiod 2>/dev/null || true
+        ;;
+    *)
+        echo "Usage: a4dj-setup fast|normal|safe|uninstall"
+        exit 1
+        ;;
+    esac
+}
+main "$@"; exit
